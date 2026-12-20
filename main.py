@@ -1,337 +1,309 @@
 """Futoshiki Blitz solver.
 
-Bitmask domains, queue propagation (batched singleton elimination
-plus inequality bound trimming), incremental hidden singles via
-exact per-unit value counts, MRV branching (degree tie-break among
-two-value cells) with least-support value ordering. State is copied
-per branch; the copies are small flat lists.
+Bitmask domains with cascading propagation: singleton elimination
+batched per row/column (only the cross unit's count moves per peer),
+inequality bound pushes, and hidden singles from per-unit value
+counts.  Branching picks the fewest-candidate cell (inequality degree
+breaks ties); values are tried in an order biased by the cell's
+inequality position and peer support.  State is copied on branch.
+Mask facts (popcount, extremes, bit values) come from 256-entry
+tables so the hot loops avoid method calls.
 """
 import os
 import sys
 
-# ABOVE[m]: bits above the lowest set bit of m; BELOW[m]: bits below
-# the highest set bit. Bit v (1..8) represents value v.
-ABOVE = [0] * 512
-BELOW = [0] * 512
-for _m in range(1, 512):
-    _lo = (_m & -_m).bit_length() - 1
-    _hi = _m.bit_length() - 1
-    ABOVE[_m] = 0x1FE & ~((1 << (_lo + 1)) - 1)
-    BELOW[_m] = (1 << _hi) - 2 if _hi >= 2 else 0
-BITVAL = [0] * 512
+sys.setrecursionlimit(10000)
+
+POP = [bin(i).count("1") for i in range(256)]
+MINV = [((i & -i).bit_length() if i else 0) for i in range(256)]
+MAXV = [i.bit_length() for i in range(256)]
+BITVAL = [0] * 256
 for _v in range(1, 9):
-    BITVAL[1 << _v] = _v
-POP = [bin(i).count("1") for i in range(512)]
+    BITVAL[1 << (_v - 1)] = _v
 
-_tables = {}
-_DIG = [b"", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8"]
+_STRUCT = {}
 
 
-def tables(n):
-    t = _tables.get(n)
-    if t is None:
+def _struct(n):
+    """Per-size peer/unit tables, built once and reused across puzzles."""
+    st = _STRUCT.get(n)
+    if st is None:
         nn = n * n
         stride = n + 1
-        units = [tuple(r * n + c for c in range(n)) for r in range(n)]
-        units += [tuple(r * n + c for r in range(n)) for c in range(n)]
-        row_peers, col_peers, ro, co, runit, cunit = [], [], [], [], [], []
+        row_peers = []
+        col_peers = []
+        row_cells = []
+        col_cells = []
+        off1 = []
+        off2 = []
         for i in range(nn):
             r, c = divmod(i, n)
-            ro.append(r * stride)
-            co.append((n + c) * stride)
-            runit.append(units[r])
-            cunit.append(units[n + c])
-            row_peers.append(tuple(r * n + cc for cc in range(n)
-                                   if cc != c))
-            col_peers.append(tuple(rr * n + c for rr in range(n)
-                                   if rr != r))
-        t = (row_peers, col_peers, units, ro, co, runit, cunit,
-             (1 << (n + 1)) - 2)
-        _tables[n] = t
-    return t
+            row = [r * n + k for k in range(n)]
+            col = [k * n + c for k in range(n)]
+            row_cells.append(row)
+            col_cells.append(col)
+            row_peers.append([x for x in row if x != i])
+            col_peers.append([x for x in col if x != i])
+            off1.append(r * stride)
+            off2.append((n + c) * stride)
+        full = (1 << n) - 1
+        # gt[m]: values > m ; lt[m]: values < m   (m in 0..n+1)
+        gt = [full & ~((1 << m) - 1) if m <= n else 0 for m in range(n + 2)]
+        lt = [(1 << (m - 1)) - 1 if m >= 1 else 0 for m in range(n + 2)]
+        st = (row_peers, col_peers, row_cells, col_cells,
+              off1, off2, full, gt, lt)
+        _STRUCT[n] = st
+    return st
 
 
-def solve_one(n, givens, flat, k):
-    """givens: nn ints (0=empty); flat: 4k inequality coordinates."""
+def _solve_one(n, givens, ineqs, out):
+    (row_peers, col_peers, row_cells, col_cells,
+     off1, off2, full, gt, lt) = _struct(n)
     nn = n * n
-    row_peers, col_peers, units, ro, co, runit, cunit, full = tables(n)
     stride = n + 1
-    greater = [[] for _ in range(nn)]
-    lesser = [[] for _ in range(nn)]
-    degree = [0] * nn
-    ineqs = []
-    for t in range(k):
-        a = flat[4 * t] * n + flat[4 * t + 1]
-        b = flat[4 * t + 2] * n + flat[4 * t + 3]
-        ineqs.append((a, b))
-        greater[a].append(b)
-        lesser[b].append(a)
-        degree[a] += 1
-        degree[b] += 1
-    # static domain bounds from longest inequality chains
-    lo = [1] * nn
-    hi = [n] * nn
-    for _ in range(n):
-        changed = False
-        for a, b in ineqs:
-            if lo[b] <= lo[a]:
-                lo[b] = lo[a] + 1
-                changed = True
-            if hi[a] >= hi[b]:
-                hi[a] = hi[b] - 1
-                changed = True
-        if not changed:
-            break
-    # cnt[unit*stride + v]: holders of value v in that row/column unit
-    dom = [0] * nn
-    cnt = [0] * (2 * n * stride)
-    bv = BITVAL
-    for i in range(nn):
-        g = givens[i]
+
+    # smaller[a] holds cells that must exceed a; larger[b] cells that
+    # must stay below b.  ineqs is a flat [a, b, a, b, ...] list.
+    smaller = [[] for _ in range(nn)]
+    larger = [[] for _ in range(nn)]
+    for x in range(0, len(ineqs), 2):
+        a = ineqs[x]
+        b = ineqs[x + 1]
+        smaller[a].append(b)
+        larger[b].append(a)
+
+    dom = [(1 << (g - 1)) if g else full for g in givens]
+    # Every unit starts with all n cells holding every value; givens
+    # then subtract the values they rule out.
+    cnt = [n] * (2 * n * stride)
+    for i, g in enumerate(givens):
         if g:
-            m = 1 << g
-        else:
-            m = full
-            if lo[i] > 1:
-                m &= ~((1 << lo[i]) - 1)
-            if hi[i] < n:
-                m &= (1 << (hi[i] + 1)) - 1
-        dom[i] = m
-        r0, c0 = ro[i], co[i]
-        while m:
-            b = m & -m
-            v = bv[b]
-            cnt[r0 + v] += 1
-            cnt[c0 + v] += 1
-            m ^= b
-    above, below, pop = ABOVE, BELOW, POP
+            o1 = off1[i]
+            o2 = off2[i]
+            m = full ^ (1 << (g - 1))
+            while m:
+                bit = m & -m
+                v = BITVAL[bit]
+                cnt[o1 + v] -= 1
+                cnt[o2 + v] -= 1
+                m ^= bit
 
-    def shrink(dom, cnt, queue, inq, j, nd):
-        """Narrow dom[j] to nd; update counts, fire hidden singles.
-        Only cells that can propagate further (singleton, or with
-        inequality neighbours) enter the queue."""
-        old = dom[j]
-        dom[j] = nd
-        if nd == 0:
+    def elim(dom, cnt, i, row_peers=row_peers, col_peers=col_peers,
+             row_cells=row_cells, col_cells=col_cells, off1=off1,
+             off2=off2, smaller=smaller, larger=larger, gt=gt, lt=lt,
+             BITVAL=BITVAL, MINV=MINV, MAXV=MAXV):
+        """Cell i is a singleton: remove its value from row/col peers.
+
+        Per peer only the cross unit's count moves (with its hidden
+        single check); the singleton's own unit count is settled in
+        one subtraction per side once the side is done.
+        """
+        bit = dom[i]
+        v = BITVAL[bit]
+        for peers_i, cross_off, cross_cells, own_slot in (
+                (row_peers[i], off2, col_cells, off1[i] + v),
+                (col_peers[i], off1, row_cells, off2[i] + v)):
+            removed_peers = 0
+            for p in peers_i:
+                d = dom[p]
+                if not d & bit:
+                    continue
+                new = d ^ bit
+                if not new:
+                    return False
+                dom[p] = new
+                removed_peers += 1
+                co = cross_off[p] + v
+                c = cnt[co] - 1
+                cnt[co] = c
+                if c == 0:
+                    return False
+                if c == 1:
+                    for j in cross_cells[p]:
+                        if dom[j] & bit:
+                            if dom[j] != bit and not shrink(dom, cnt, j, bit):
+                                return False
+                            break
+                if new & (new - 1) == 0:
+                    if not elim(dom, cnt, p):
+                        return False
+                if bit & ((new & -new) - 1):
+                    keep_gt = gt[MINV[new]]
+                    for j in smaller[p]:
+                        if dom[j] & ~keep_gt and not shrink(dom, cnt, j,
+                                                            keep_gt):
+                            return False
+                if bit >> MAXV[new]:
+                    keep_lt = lt[MAXV[new]]
+                    for j in larger[p]:
+                        if dom[j] & ~keep_lt and not shrink(dom, cnt, j,
+                                                            keep_lt):
+                            return False
+            cnt[own_slot] -= removed_peers
+        return True
+
+    def shrink(dom, cnt, i, keep, smaller=smaller, larger=larger,
+               row_cells=row_cells, col_cells=col_cells,
+               off1=off1, off2=off2, gt=gt, lt=lt,
+               BITVAL=BITVAL, MINV=MINV, MAXV=MAXV):
+        """Shrink cell i to dom[i] & keep, cascading all consequences."""
+        old = dom[i]
+        new = old & keep
+        if new == old:
+            return True
+        if not new:
             return False
-        r0, c0 = ro[j], co[j]
-        removed = old & ~nd
-        while removed:
-            b = removed & -removed
-            removed ^= b
-            v = bv[b]
-            kk = r0 + v
-            c = cnt[kk] - 1
-            cnt[kk] = c
-            if c == 0:
+        dom[i] = new
+        removed = old ^ new
+        o1 = off1[i]
+        o2 = off2[i]
+        m = removed
+        while m:
+            bit = m & -m
+            v = BITVAL[bit]
+            m ^= bit
+            c1 = cnt[o1 + v] - 1
+            cnt[o1 + v] = c1
+            if c1 == 0:
                 return False
-            if c == 1:
-                for hj in runit[j]:
-                    if dom[hj] & b:
-                        if dom[hj] != b and not shrink(
-                                dom, cnt, queue, inq, hj, b):
+            if c1 == 1:
+                for j in row_cells[i]:
+                    if dom[j] & bit:
+                        if dom[j] != bit and not shrink(dom, cnt, j, bit):
                             return False
                         break
-            kk = c0 + v
-            c = cnt[kk] - 1
-            cnt[kk] = c
-            if c == 0:
+            c2 = cnt[o2 + v] - 1
+            cnt[o2 + v] = c2
+            if c2 == 0:
                 return False
-            if c == 1:
-                for hj in cunit[j]:
-                    if dom[hj] & b:
-                        if dom[hj] != b and not shrink(
-                                dom, cnt, queue, inq, hj, b):
+            if c2 == 1:
+                for j in col_cells[i]:
+                    if dom[j] & bit:
+                        if dom[j] != bit and not shrink(dom, cnt, j, bit):
                             return False
                         break
-        if not inq[j] and (degree[j] or nd & (nd - 1) == 0):
-            inq[j] = 1
-            queue.append(j)
+        if new & (new - 1) == 0:
+            if not elim(dom, cnt, i):
+                return False
+        if removed & ((new & -new) - 1):
+            keep_gt = gt[MINV[new]]
+            for j in smaller[i]:
+                if dom[j] & ~keep_gt and not shrink(dom, cnt, j, keep_gt):
+                    return False
+        if removed >> MAXV[new]:
+            keep_lt = lt[MAXV[new]]
+            for j in larger[i]:
+                if dom[j] & ~keep_lt and not shrink(dom, cnt, j, keep_lt):
+                    return False
         return True
 
-    def propagate(dom, cnt, queue, inq):
-        while queue:
-            i = queue.pop()
-            inq[i] = 0
-            di = dom[i]
-            for j in greater[i]:
-                nd = dom[j] & above[di]
-                if nd != dom[j] and not shrink(dom, cnt, queue, inq,
-                                               j, nd):
-                    return False
-            for j in lesser[i]:
-                nd = dom[j] & below[di]
-                if nd != dom[j] and not shrink(dom, cnt, queue, inq,
-                                               j, nd):
-                    return False
-            if di & (di - 1) == 0:
-                # singleton: row peers lose the value (only their
-                # column counts move), then column peers likewise
-                v = bv[di]
-                keep = ~di
-                for j in row_peers[i]:
-                    dj = dom[j]
-                    if dj & di:
-                        nd = dj & keep
-                        if nd == 0:
-                            return False
-                        dom[j] = nd
-                        kk = co[j] + v
-                        c = cnt[kk] - 1
-                        cnt[kk] = c
-                        if c == 0:
-                            return False
-                        if c == 1:
-                            for hj in cunit[j]:
-                                if dom[hj] & di:
-                                    if dom[hj] != di and not shrink(
-                                            dom, cnt, queue, inq,
-                                            hj, di):
-                                        return False
-                                    break
-                        if not inq[j] and (degree[j]
-                                           or nd & (nd - 1) == 0):
-                            inq[j] = 1
-                            queue.append(j)
-                cnt[ro[i] + v] = 1
-                for j in col_peers[i]:
-                    dj = dom[j]
-                    if dj & di:
-                        nd = dj & keep
-                        if nd == 0:
-                            return False
-                        dom[j] = nd
-                        kk = ro[j] + v
-                        c = cnt[kk] - 1
-                        cnt[kk] = c
-                        if c == 0:
-                            return False
-                        if c == 1:
-                            for hj in runit[j]:
-                                if dom[hj] & di:
-                                    if dom[hj] != di and not shrink(
-                                            dom, cnt, queue, inq,
-                                            hj, di):
-                                        return False
-                                    break
-                        if not inq[j] and (degree[j]
-                                           or nd & (nd - 1) == 0):
-                            inq[j] = 1
-                            queue.append(j)
-                cnt[co[i] + v] = 1
-        return True
-
-    def search(dom, cnt):
-        best, bestpop, bestdeg = -1, 99, -1
-        for i in range(nn):
-            p = pop[dom[i]]
-            if p > 1 and (p < bestpop or (p == 2 and bestpop == 2
-                                          and degree[i] > bestdeg)):
-                bestpop, best = p, i
-                bestdeg = degree[i] if p == 2 else -1
+    def search(dom, cnt, smaller=smaller, larger=larger, off1=off1,
+               off2=off2, POP=POP, BITVAL=BITVAL):
+        best = -1
+        best_key = 1 << 30
+        for i, d in enumerate(dom):
+            if d & (d - 1):
+                key = (POP[d] << 5) - len(smaller[i]) - len(larger[i])
+                if key < best_key:
+                    best_key = key
+                    best = i
         if best < 0:
             return dom
-        r0, c0 = ro[best], co[best]
+        # Value order: inequality position first (a cell that must sit
+        # above others tends to hold a large value), peer support as a
+        # smaller correction.
+        net = len(smaller[best]) - len(larger[best])
+        o1 = off1[best]
+        o2 = off2[best]
         m = dom[best]
-        if bestpop == 2:
-            b1 = m & -m
-            b2 = m ^ b1
-            v1, v2 = bv[b1], bv[b2]
-            if cnt[r0 + v1] + cnt[c0 + v1] <= cnt[r0 + v2] + cnt[c0 + v2]:
-                vals = (b1, b2)
-            else:
-                vals = (b2, b1)
-        else:
-            scored = []
-            while m:
-                b = m & -m
-                v = bv[b]
-                scored.append((cnt[r0 + v] + cnt[c0 + v], b))
-                m ^= b
-            scored.sort()
-            vals = [b for _, b in scored]
-        for bit in vals:
-            dom2, cnt2 = dom[:], cnt[:]
-            queue, inq = [], bytearray(nn)
-            if shrink(dom2, cnt2, queue, inq, best, bit) and \
-                    propagate(dom2, cnt2, queue, inq):
-                res = search(dom2, cnt2)
-                if res is not None:
-                    return res
+        bits = []
+        while m:
+            bit = m & -m
+            m ^= bit
+            v = BITVAL[bit]
+            bits.append((cnt[o1 + v] + cnt[o2 + v] - 4 * net * v, bit))
+        bits.sort()
+        for _key, bit in bits:
+            d2 = dom[:]
+            c2 = cnt[:]
+            if shrink(d2, c2, best, bit):
+                got = search(d2, c2)
+                if got is not None:
+                    return got
         return None
 
-    queue, inq = [], bytearray(nn)
-    for i in range(nn):
-        d = dom[i]
-        if d & (d - 1) == 0:
-            inq[i] = 1
-            queue.append(i)
-    for a, b in ineqs:
-        for i in (a, b):
-            if not inq[i]:
-                inq[i] = 1
-                queue.append(i)
-    # initial hidden singles
-    for u in range(2 * n):
-        base = u * stride
-        unit = units[u]
-        for v in range(1, n + 1):
-            if cnt[base + v] == 1:
-                b = 1 << v
-                for hj in unit:
-                    if dom[hj] & b:
-                        if dom[hj] != b and not shrink(
-                                dom, cnt, queue, inq, hj, b):
-                            return None
-                        break
-    if not propagate(dom, cnt, queue, inq):
-        return None
-    solved = search(dom, cnt)
-    return [bv[d] for d in solved] if solved else None
+    ok = True
+    for i, g in enumerate(givens):
+        if g and not elim(dom, cnt, i):
+            ok = False
+            break
+    if ok:
+        for x in range(0, len(ineqs), 2):
+            a = ineqs[x]
+            b = ineqs[x + 1]
+            keep_gt = gt[MINV[dom[a]]]
+            if dom[b] & ~keep_gt and not shrink(dom, cnt, b, keep_gt):
+                ok = False
+                break
+            keep_lt = lt[MAXV[dom[b]]]
+            if dom[a] & ~keep_lt and not shrink(dom, cnt, a, keep_lt):
+                ok = False
+                break
+    if ok:
+        sol = search(dom, cnt)
+        if sol is None:
+            sol = dom
+    else:
+        sol = dom
+
+    app = out.append
+    for r in range(n):
+        base = r * n
+        for c in range(n):
+            d = sol[base + c]
+            app(48 + MINV[d] if d else 48)
+            app(32 if c < n - 1 else 10)
 
 
 def solve_batch(data):
     nums = list(map(int, data.split()))
-    if not nums:
-        return ""
     pos = 1
     out = bytearray()
     for _ in range(nums[0]):
-        n, k = nums[pos], nums[pos + 1]
+        n = nums[pos]
+        k = nums[pos + 1]
         pos += 2
         nn = n * n
         givens = nums[pos:pos + nn]
         pos += nn
-        flat = nums[pos:pos + 4 * k]
-        pos += 4 * k
-        sol = solve_one(n, givens, flat, k)
-        for r in range(n):
-            out += b" ".join(map(_DIG.__getitem__, sol[r * n:(r + 1) * n]))
-            out.append(10)
-    return bytes(out).decode()
+        ineqs = []
+        app = ineqs.append
+        for _ in range(k):
+            app(nums[pos] * n + nums[pos + 1])
+            app(nums[pos + 2] * n + nums[pos + 3])
+            pos += 4
+        _solve_one(n, givens, ineqs, out)
+    return bytes(out)
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    data = None
-    name = None
-    try:
-        for fn in sorted(os.listdir(in_dir)):
-            if fn.endswith(".in"):
-                name = fn[:-3]
-                with open(os.path.join(in_dir, fn), "rb") as f:
-                    data = f.read()
-                break
-    except OSError:
-        data = None
-    if data is None:
-        sys.stdout.write(solve_batch(sys.stdin.buffer.read()))
-        return
-    result = solve_batch(data)
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, name + ".out"), "w") as f:
-        f.write(result)
+    names = []
+    if os.path.isdir(in_dir):
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    if names:
+        os.makedirs(out_dir, exist_ok=True)
+        for name in names:
+            with open(os.path.join(in_dir, name), "rb") as fh:
+                data = fh.read()
+            result = solve_batch(data)
+            with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
+                fh.write(result)
+    else:
+        data = sys.stdin.buffer.read()
+        if data.split():
+            sys.stdout.buffer.write(solve_batch(data))
 
 
 if __name__ == "__main__":
