@@ -1,47 +1,29 @@
-# Futoshiki Blitz: Fastest Inequality Grid Solver
+# Futoshiki Blitz — fastest inequality grid solver
 
 [![make.fun](https://make.fun/badge/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989.svg)](https://make.fun/bounty/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989)
 [![rank](https://make.fun/badge/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989/indra260/futoshiki-blitz-1217/rank.svg)](https://make.fun/bounty/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989)
 [![reward](https://make.fun/badge/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989/indra260/futoshiki-blitz-1217/reward.svg)](https://make.fun/bounty/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989)
 
-Entry for the make.fun bounty
-[Futoshiki Blitz: Fastest Inequality Grid Solver](https://make.fun/bounty/u-bryanphan-futoshiki-blitz-fastest-inequality-grid-e089a989):
-solve batches of Futoshiki puzzles (Latin squares with inequality
-clues, N = 4..8) in the least total CPU time.
+Single-file Python solver for batches of Futoshiki puzzles
+(N = 4..8 Latin grids with `<` inequality clues, unique solution),
+tuned for least total CPU time.
 
-## Approach
+## How it works
 
-`main.py` (Python 3.13, standard library only) keeps each cell's
-possible values as a bitmask and propagates to a fixed point before
-branching:
+- Bitmask domains seeded by static longest-chain inequality bounds.
+- Queue propagation: singleton elimination is batched per row/column
+  (only the cross-unit holder counts move), and inequality bounds
+  trim both directions through keep-mask tables. Cells that cannot
+  propagate further never enter the queue.
+- Hidden singles are incremental: an exact holder count per unit and
+  value is maintained on every shrink, so a count dropping to one
+  assigns its holder immediately and a drop to zero is an instant
+  contradiction.
+- Search branches on the fewest-values cell (inequality degree breaks
+  ties among two-value cells) and tries least-support values first.
+  Branch state is copied as small flat lists.
+- Flat-integer parsing and bytearray output keep plumbing lean.
 
-- singleton elimination across row/column peers,
-- inequality bound trimming (a greater neighbour keeps only values
-  above the cell's minimum, a smaller one only below its maximum),
-  with per-domain keep-masks precomputed for all 256 masks,
-- static chain bounds from the longest inequality chain ending and
-  starting at each cell, so propagation only seeds from singletons,
-- hidden singles, scanned only in row/column units a change touched,
-  using a once/twice bitmask sweep per unit,
-- MRV branching (fewest remaining values first) with least-support
-  value ordering.
-
-It reads the batch from `/input/<id>.in` and writes the solved grids
-to `/output/<id>.out` (the `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR`
-environment variables override those directories); run by hand with
-no input directory it falls back to stdin/stdout.
-
-## Verification
-
-- All three public examples (`ex1-brief`, `ex2-edges`, `p1-practice`)
-  reproduce the reference output byte for byte, deterministically.
-- 380 fuzz puzzles (N = 4..8, random and minimal clue sets, including
-  unsatisfiable corruptions) agree with an independent solution
-  counter: 0 mismatches.
-- In-process medians on this machine: `ex2-edges` 2.19 ms,
-  `p1-practice` 8.92 ms; 48 generated minimal-clue 8x8 puzzles sum to
-  27.2 ms of per-puzzle medians (median 0.31 ms, worst 5.44 ms).
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Reads the batch from the input directory (`MAKEFUN_INPUT_DIR`,
+falling back to `/input`, then stdin) and writes solved grids to
+the output directory.
